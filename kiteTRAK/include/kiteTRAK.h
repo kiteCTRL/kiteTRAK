@@ -120,6 +120,13 @@ void melee_coord_clamp(const int xIn, const int yIn, float &xOut, float &yOut) {
 	yOut = truncf(yIn*scale)/80.0f;
 }
 
+void print_aligned_melee_value(float value) {
+    if (value >= 0.0f) {
+        display.print(' ');
+    }
+    display.print(value, 4);
+}
+
 // Assign Buttons to Struct
 void assign_buttons(Buttons &btn, const uint8_t* input_buf) {
     btn.A = get_nth_bit(input_buf[0], 0);
@@ -425,10 +432,16 @@ void display_buttons_dash(const Buttons &btn, uint8_t* input_buf = nullptr) {
     display.println();
 
     display.println("Analog Inputs:");
-    display.printf("Ax:% 7.4f", btn.Ax_melee);
-    display.printf(" Ay:% 7.4f\n", btn.Ay_melee);
-    display.printf("Cx:% 7.4f", btn.Cx_melee);
-    display.printf(" Cy:% 7.4f\n", btn.Cy_melee);
+    display.print("Ax:");
+    print_aligned_melee_value(btn.Ax_melee);
+    display.print(" Ay:");
+    print_aligned_melee_value(btn.Ay_melee);
+    display.println();
+    display.print("Cx:");
+    print_aligned_melee_value(btn.Cx_melee);
+    display.print(" Cy:");
+    print_aligned_melee_value(btn.Cy_melee);
+    display.println();
     display.printf("La:%03d", btn.La);
     display.printf(" Ra:%03d", btn.Ra);
 }

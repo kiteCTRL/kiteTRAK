@@ -1,5 +1,8 @@
 #include <stdio.h>
 #include <cmath>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <EEPROM.h>
 #include "hardware/spi.h"
 #include "hardware/dma.h"
@@ -14,12 +17,47 @@ uint8_t dma_buf[FRAME_LEN];
 // DMA state for non-blocking SPI transfers
 static int kt_dma_chan = -1;
 static volatile bool kt_dma_busy = false;
-static volatile bool kt_dma_data_ready = false;
+
+struct ReceivedFrame {
+  uint8_t payload[BUF_LEN];
+  uint32_t timestamp_us;
+};
+
+constexpr uint32_t RX_QUEUE_SIZE = 64;
+static ReceivedFrame rx_queue[RX_QUEUE_SIZE];
+static std::atomic<uint32_t> rx_head{0};
+static std::atomic<uint32_t> rx_tail{0};
+static std::atomic<uint32_t> rx_dropped{0};
+static std::atomic<uint32_t> rx_invalid{0};
 
 // DMA IRQ handler forward declaration
 static void kt_dma_irq_handler(void);
 
-// DMA IRQ handler: clears DMA interrupt, copies data to input buffer, and marks data ready
+static void publish_received_frame(const uint8_t* payload) {
+  const uint32_t head = rx_head.load(std::memory_order_relaxed);
+  const uint32_t next_head = (head + 1) % RX_QUEUE_SIZE;
+  if (next_head == rx_tail.load(std::memory_order_acquire)) {
+    rx_dropped.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+
+  memcpy(rx_queue[head].payload, payload, BUF_LEN);
+  rx_queue[head].timestamp_us = time_us_32();
+  rx_head.store(next_head, std::memory_order_release);
+}
+
+static bool consume_received_frame(ReceivedFrame& frame) {
+  const uint32_t tail = rx_tail.load(std::memory_order_relaxed);
+  if (tail == rx_head.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  frame = rx_queue[tail];
+  rx_tail.store((tail + 1) % RX_QUEUE_SIZE, std::memory_order_release);
+  return true;
+}
+
+// DMA IRQ handler: validates and publishes complete input frames.
 static void kt_dma_irq_handler(void) {
   if (kt_dma_chan >= 0) {
     dma_hw->ints0 = 1u << kt_dma_chan; // clear IRQ for our channel
@@ -34,11 +72,14 @@ static void kt_dma_irq_handler(void) {
 
     if (sof_idx < FRAME_LEN &&
         dma_buf[(sof_idx + FRAME_LEN - 1) % FRAME_LEN] == EOF_MARKER) {
+      uint8_t payload[BUF_LEN];
       for (size_t i = 0; i < BUF_LEN; ++i) {
-        in_buf[i] = dma_buf[(sof_idx + 1 + i) % FRAME_LEN];
+        payload[i] = dma_buf[(sof_idx + 1 + i) % FRAME_LEN];
       }
+      publish_received_frame(payload);
+    } else {
+      rx_invalid.fetch_add(1, std::memory_order_relaxed);
     }
-    kt_dma_data_ready = true;
   }
   kt_dma_busy = false;
 }
@@ -73,7 +114,8 @@ struct DefaultScreenSettings {
   int cal_view_index;
 };
 
-const uint32_t DEFAULT_SCREEN_MAGIC = 0x4B54524B;
+const uint32_t DEFAULT_SCREEN_MAGIC = 0x4B54524C;
+const uint32_t LEGACY_DEFAULT_SCREEN_MAGIC = 0x4B54524B;
 const unsigned long DEFAULT_SCREEN_HOLD_MS = 3000;
 unsigned long default_screen_hold_start = 0;
 bool default_screen_hold_active = false;
@@ -107,6 +149,191 @@ int max_inputs_per_minute = 0; // track peak IPM
 const int IPM_SCALE = 60 / WINDOW_SECONDS; // scale factor to convert window to per-minute (60/6 = 10)
 const int MAX_IPM = 1000; // graph vertical axis max in inputs-per-minute
 const int IPM_FLAME = 700; // IPM level to trigger flame animation
+
+constexpr uint32_t WAVE_HISTORY_SIZE = 256;
+constexpr uint32_t WAVE_CAPTURE_SIZE = 256;
+constexpr uint32_t WAVE_PRETRIGGER_US = 50000;
+constexpr uint32_t WAVE_POSTTRIGGER_US = 150000;
+constexpr uint32_t WAVE_WINDOW_US = WAVE_PRETRIGGER_US + WAVE_POSTTRIGGER_US;
+
+struct StickWaveSample {
+  uint32_t timestamp_us;
+  int16_t ax;
+  int16_t ay;
+  int16_t cx;
+  int16_t cy;
+};
+
+StickWaveSample waveform_history[WAVE_HISTORY_SIZE] = {};
+StickWaveSample waveform_capture[WAVE_CAPTURE_SIZE] = {};
+uint32_t waveform_history_next = 0;
+uint32_t waveform_history_count = 0;
+uint32_t waveform_capture_count = 0;
+bool waveform_stick_c = false;
+bool waveform_axis_y = false;
+bool waveform_armed = false;
+bool waveform_capturing = false;
+bool waveform_capture_done = false;
+int waveform_initial_direction = 0;
+int waveform_max_snapback = 0;
+uint32_t waveform_trigger_us = 0;
+bool waveform_prev_a = false;
+bool waveform_prev_x = false;
+bool waveform_prev_y = false;
+
+static int16_t selected_wave_value(const StickWaveSample& sample) {
+  if (waveform_stick_c) {
+    return waveform_axis_y ? sample.cy : sample.cx;
+  }
+  return waveform_axis_y ? sample.ay : sample.ax;
+}
+
+static void reset_waveform_capture() {
+  waveform_armed = false;
+  waveform_capturing = false;
+  waveform_capture_done = false;
+  waveform_initial_direction = 0;
+  waveform_max_snapback = 0;
+  waveform_capture_count = 0;
+}
+
+static void record_waveform_sample(const Buttons& buttons, uint32_t timestamp_us,
+                                   bool capture_enabled) {
+  StickWaveSample sample = {
+    timestamp_us,
+    static_cast<int16_t>(buttons.Ax - ORG),
+    static_cast<int16_t>(buttons.Ay - ORG),
+    static_cast<int16_t>(buttons.Cx - ORG),
+    static_cast<int16_t>(buttons.Cy - ORG)
+  };
+  waveform_history[waveform_history_next] = sample;
+  waveform_history_next = (waveform_history_next + 1) % WAVE_HISTORY_SIZE;
+  if (waveform_history_count < WAVE_HISTORY_SIZE) {
+    waveform_history_count++;
+  }
+
+  if (!capture_enabled || waveform_capturing) {
+    if (waveform_capturing) {
+      const uint32_t elapsed_us = timestamp_us - waveform_trigger_us;
+      if (elapsed_us <= WAVE_POSTTRIGGER_US) {
+        if (waveform_capture_count < WAVE_CAPTURE_SIZE) {
+          waveform_capture[waveform_capture_count++] = sample;
+        }
+        const int16_t value = selected_wave_value(sample);
+        const int opposite_excursion = waveform_initial_direction > 0
+                                         ? -value
+                                         : value;
+        waveform_max_snapback = std::max(waveform_max_snapback,
+                                         std::max(0, opposite_excursion));
+      }
+      if (elapsed_us >= WAVE_POSTTRIGGER_US) {
+        waveform_capturing = false;
+        waveform_capture_done = true;
+        waveform_armed = false;
+      }
+    }
+    return;
+  }
+
+  const int16_t value = selected_wave_value(sample);
+  if (!waveform_armed) {
+    if (abs(value) >= 80) {
+      waveform_armed = true;
+      waveform_initial_direction = value > 0 ? 1 : -1;
+    }
+    return;
+  }
+
+  if (abs(value) < 23) {
+    waveform_trigger_us = timestamp_us;
+    waveform_capture_count = 0;
+    const uint32_t history_start =
+      (waveform_history_next + WAVE_HISTORY_SIZE - waveform_history_count) %
+      WAVE_HISTORY_SIZE;
+    for (uint32_t i = 0; i < waveform_history_count; ++i) {
+      const StickWaveSample& prior =
+        waveform_history[(history_start + i) % WAVE_HISTORY_SIZE];
+      const int32_t relative_us =
+        static_cast<int32_t>(prior.timestamp_us - waveform_trigger_us);
+      if (relative_us >= -static_cast<int32_t>(WAVE_PRETRIGGER_US) &&
+          relative_us <= 0 &&
+          waveform_capture_count < WAVE_CAPTURE_SIZE) {
+        waveform_capture[waveform_capture_count++] = prior;
+      }
+    }
+    waveform_max_snapback = 0;
+    waveform_capturing = true;
+    waveform_capture_done = false;
+  }
+}
+
+static void draw_stick_waveform() {
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setFont();
+  display.setCursor(0, 0);
+  display.printf("%c%c Snapback", waveform_stick_c ? 'C' : 'A',
+                 waveform_axis_y ? 'y' : 'x');
+  display.setCursor(79, 0);
+  if (waveform_capture_done) {
+    display.printf("Max:%d", waveform_max_snapback);
+  } else {
+    display.print("Max:--");
+  }
+  const int graph_x = 0;
+  const int graph_y = 12;
+  const int graph_w = 128;
+  const int graph_h = 52;
+  const int center_y = graph_y + graph_h / 2;
+  const float y_scale = (graph_h - 2) / 210.0f;
+  display.drawRect(graph_x, graph_y, graph_w, graph_h, SSD1306_WHITE);
+
+  for (int x = graph_x + 1; x < graph_x + graph_w - 1; x += 4) {
+    display.drawPixel(x, center_y, SSD1306_WHITE);
+  }
+  const int deadzone_pixels = static_cast<int>(23 * y_scale + 0.5f);
+  for (int x = graph_x + 1; x < graph_x + graph_w - 1; x += 4) {
+    display.drawPixel(x, center_y - deadzone_pixels, SSD1306_WHITE);
+    display.drawPixel(x, center_y + deadzone_pixels, SSD1306_WHITE);
+  }
+
+  const int trigger_x =
+    graph_x + static_cast<int>(WAVE_PRETRIGGER_US * graph_w / WAVE_WINDOW_US);
+  for (int y = graph_y + 1; y < graph_y + graph_h - 1; y += 4) {
+    display.drawPixel(trigger_x, y, SSD1306_WHITE);
+  }
+
+  if (!waveform_capture_done) {
+    return;
+  }
+
+  bool has_previous = false;
+  int previous_x = 0;
+  int previous_y = 0;
+  for (uint32_t i = 0; i < waveform_capture_count; ++i) {
+    const StickWaveSample& sample = waveform_capture[i];
+    const int32_t relative_us =
+      static_cast<int32_t>(sample.timestamp_us - waveform_trigger_us);
+    const int32_t window_us =
+      relative_us + static_cast<int32_t>(WAVE_PRETRIGGER_US);
+    if (window_us < 0 || window_us > static_cast<int32_t>(WAVE_WINDOW_US)) {
+      continue;
+    }
+
+    const int x = graph_x + window_us * (graph_w - 1) / WAVE_WINDOW_US;
+    const int16_t value = selected_wave_value(sample);
+    int y = center_y - static_cast<int>(lroundf(value * y_scale));
+    y = std::max(graph_y + 1, std::min(graph_y + graph_h - 2, y));
+    if (has_previous) {
+      display.drawLine(previous_x, previous_y, x, y, SSD1306_WHITE);
+    } else {
+      display.drawPixel(x, y, SSD1306_WHITE);
+    }
+    previous_x = x;
+    previous_y = y;
+    has_previous = true;
+  }
+}
 
 // Splash animation state
 const int MAX_SPLASHES = 30;
@@ -157,7 +384,6 @@ void loop() {
     // If DMA available and not busy, kick off a non-blocking DMA transfer
     if (kt_dma_chan >= 0 && !kt_dma_busy) {
       kt_dma_busy = true;
-      kt_dma_data_ready = false;
       
       // Configure and start DMA transfer: read from SPI0 DR, write to dma_buf
       dma_channel_config c = dma_channel_get_default_config(kt_dma_chan);
@@ -186,17 +412,26 @@ void setup1() {
   EEPROM.begin(sizeof(DefaultScreenSettings));
   DefaultScreenSettings default_screen;
   EEPROM.get(0, default_screen);
-  if (default_screen.magic == DEFAULT_SCREEN_MAGIC &&
+  const bool legacy_settings =
+    default_screen.magic == LEGACY_DEFAULT_SCREEN_MAGIC;
+  const bool valid_cal_view =
+    legacy_settings
+      ? default_screen.cal_view_index >= 0 && default_screen.cal_view_index < 7
+      : default_screen.cal_view_index >= 0 && default_screen.cal_view_index < 8;
+  if ((default_screen.magic == DEFAULT_SCREEN_MAGIC || legacy_settings) &&
       default_screen.disp_mode >= 0 && default_screen.disp_mode < NUM_MODES &&
       default_screen.input_view_index >= 0 && default_screen.input_view_index < 3 &&
       default_screen.ipm_view_index >= 0 && default_screen.ipm_view_index < 2 &&
       default_screen.anim_view_index >= 0 && default_screen.anim_view_index < 3 &&
-      default_screen.cal_view_index >= 0 && default_screen.cal_view_index < 7) {
+      valid_cal_view) {
     disp_mode = default_screen.disp_mode;
     input_view_index = default_screen.input_view_index;
     ipm_view_index = default_screen.ipm_view_index;
     anim_view_index = default_screen.anim_view_index;
     cal_view_index = default_screen.cal_view_index;
+    if (legacy_settings && cal_view_index >= 2) {
+      cal_view_index++;
+    }
   }
 
   // Initialize splash array
@@ -211,11 +446,41 @@ void setup1() {
 }
 
 void loop1() {
-  // Assign button states to btn
-  assign_buttons(btn, in_buf);
+  ReceivedFrame received_frame;
+  while (consume_received_frame(received_frame)) {
+    memcpy(in_buf, received_frame.payload, BUF_LEN);
+    assign_buttons(btn, in_buf);
+    parse_phob_config(phob_config, in_buf);
 
-  // Parse PhobGCC configuration data
-  parse_phob_config(phob_config, in_buf);
+    bool waveform_selection_changed = false;
+    const bool waveform_controls_active =
+      disp_mode == MODE_CALIBRATION && cal_view_index == 2 &&
+      !disp_menu && !phob_config.safe_mode;
+    if (waveform_controls_active) {
+      if (btn.A && !waveform_prev_a) {
+        waveform_stick_c = !waveform_stick_c;
+        waveform_selection_changed = true;
+      }
+      if (btn.X && !waveform_prev_x) {
+        waveform_axis_y = false;
+        waveform_selection_changed = true;
+      }
+      if (btn.Y && !waveform_prev_y) {
+        waveform_axis_y = true;
+        waveform_selection_changed = true;
+      }
+    }
+    waveform_prev_a = btn.A;
+    waveform_prev_x = btn.X;
+    waveform_prev_y = btn.Y;
+
+    if (waveform_selection_changed) {
+      reset_waveform_capture();
+    }
+    record_waveform_sample(
+      btn, received_frame.timestamp_us,
+      waveform_controls_active);
+  }
 
   // Check for any input activity to track idle timeout
   unsigned long now_ms = to_ms_since_boot(get_absolute_time());
@@ -308,15 +573,19 @@ void loop1() {
       // Sticks view
       display_stick(btn, "a");
       display.setCursor(0, 46);
-      display.printf("Ax:% 7.4f", btn.Ax_melee);
+      display.print("Ax:");
+      print_aligned_melee_value(btn.Ax_melee);
       display.setCursor(0, 55);
-      display.printf("Ay:% 7.4f", btn.Ay_melee);
+      display.print("Ay:");
+      print_aligned_melee_value(btn.Ay_melee);
 
       display_stick(btn, "c");
       display.setCursor(68, 0);
-      display.printf("Cx:% 7.4f", btn.Cx_melee);
+      display.print("Cx:");
+      print_aligned_melee_value(btn.Cx_melee);
       display.setCursor(68, 9);
-      display.printf("Cy:% 7.4f", btn.Cy_melee);
+      display.print("Cy:");
+      print_aligned_melee_value(btn.Cy_melee);
     } else if (input_view_index == 1) {
       // Buttons view
       draw_dpad(2, 0);
@@ -706,21 +975,21 @@ void loop1() {
 
   // Display PhobGCC Settings / QR Code for Calibration
   if (disp_mode == MODE_CALIBRATION && !disp_menu) {
-    // Show help while C-stick down is held, except during active stick
-    // calibration, where D-pad down is reserved for help.
+    // D-pad down opens help on stick calibration and waveform views.
     const bool active_stick_calibration =
       cal_view_index == 1 && phob_config.calibration_step >= 0;
-    const bool help_input = active_stick_calibration
+    const bool dpad_help_view = active_stick_calibration || cal_view_index == 2;
+    const bool help_input = dpad_help_view
                               ? btn.Dd
                               : cal_view_index != 0 && btn.Cy_melee < -0.9f;
     cal_help_menu = help_input && !btn.Z && !phob_config.safe_mode;
     
     // Toggle between views with D-pad down/up + Z
     if (btn.Dd && btn.Z && !down_pressed) {
-      cal_view_index = (cal_view_index + 1) % 7; // increment view index (7 views: 0-6)
+      cal_view_index = (cal_view_index + 1) % 8; // increment view index (8 views: 0-7)
       down_pressed = true;
     } else if (btn.Du && btn.Z && !down_pressed) {
-      cal_view_index = (cal_view_index - 1 + 7) % 7; // decrement view index
+      cal_view_index = (cal_view_index - 1 + 8) % 8; // decrement view index
       down_pressed = true;
     } else if (!btn.Dd && !btn.Du) {
       down_pressed = false;
@@ -770,9 +1039,11 @@ void loop1() {
         display_stick(btn, "a");
         display_stick(btn, "c");
         display.setCursor(0, 46);
-        display.printf("Ax:% 7.4f", btn.Ax_melee);
+        display.print("Ax:");
+        print_aligned_melee_value(btn.Ax_melee);
         display.setCursor(0, 55);
-        display.printf("Ay:% 7.4f", btn.Ay_melee);
+        display.print("Ay:");
+        print_aligned_melee_value(btn.Ay_melee);
         if (phob_config.calibration_step >= 0) {
           display.setFont(&Picopixel);
           display.setCursor(62, 15);
@@ -795,9 +1066,11 @@ void loop1() {
         display_stick(btn, "a");
         display_stick(btn, "c");
         display.setCursor(68, 0);
-        display.printf("Cx:% 7.4f", btn.Cx_melee);
+        display.print("Cx:");
+        print_aligned_melee_value(btn.Cx_melee);
         display.setCursor(68, 9);
-        display.printf("Cy:% 7.4f", btn.Cy_melee);
+        display.print("Cy:");
+        print_aligned_melee_value(btn.Cy_melee);
         if (phob_config.calibration_step >= 0) {
           display.setFont(&Picopixel);
           display.setCursor(0, 51);
@@ -818,6 +1091,8 @@ void loop1() {
         } 
       }
     } else if (cal_view_index == 2) {
+      draw_stick_waveform();
+    } else if (cal_view_index == 3) {
       // Display A-Stick settings
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -838,7 +1113,7 @@ void loop1() {
       display.setCursor(91, 13);
       display.print("Y");
       display.drawLine(90, 14, 94, 14, 1);
-    } else if (cal_view_index == 3) {
+    } else if (cal_view_index == 4) {
       // Display C-Stick settings
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -858,7 +1133,7 @@ void loop1() {
       display.setCursor(91, 13);
       display.print("Y");
       display.drawLine(90, 14, 94, 14, 1);
-    } else if (cal_view_index == 4) {
+    } else if (cal_view_index == 5) {
       // Display Trigger settings
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -866,12 +1141,12 @@ void loop1() {
       display.setCursor(0, 0);
       display.println("Trigger Settings:");
       display.println();
-      display.printf("L Mode  : %d \n", phob_config.lConfig);
+      display.printf("L Mode  : %d \n", phob_config.lConfig + 1);
       display.printf("L Offset: %d \n", phob_config.lTriggerOffset);
       display.println();
-      display.printf("R Mode  : %d \n", phob_config.rConfig);
+      display.printf("R Mode  : %d \n", phob_config.rConfig + 1);
       display.printf("R Offset: %d", phob_config.rTriggerOffset);
-    } else if (cal_view_index == 5) {
+    } else if (cal_view_index == 6) {
       // Button remaps
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -911,7 +1186,7 @@ void loop1() {
       display.printf("Y<->%s", get_button_name(phob_config.yRemap));
       display.setCursor(54, 46);
       display.printf("Z<->%s", get_button_name(phob_config.zRemap));
-    } else if (cal_view_index == 6) {
+    } else if (cal_view_index == 7) {
       // Other settings
       display.setTextSize(1);
       display.setTextColor(SSD1306_WHITE);
@@ -920,7 +1195,7 @@ void loop1() {
       display.println("Other Settings:");
       display.println();
       display.printf("Auto Initialize: %s \n", phob_config.autoInit ? "On" : "Off");
-      display.printf("Tournament Mode: %d \n", phob_config.tournamentToggle);
+      display.printf("Tournament Mode: %d \n", phob_config.tournamentToggle + 1);
       display.printf("Rumble Strength: %d", phob_config.rumble);
     }
     
@@ -982,6 +1257,12 @@ void loop1() {
         }
         
       } else if (cal_view_index == 2) {
+        display.setCursor(0, 0);
+        display.println("Snapback Inputs:");
+        display.println();
+        display.println("Change Direction: X/Y");
+        display.println("Change Stick: A");
+      } else if (cal_view_index == 3) {
         // A-Stick settings help
         display.setCursor(0, 0);
         display.println("A-Stick Commands:");
@@ -992,7 +1273,7 @@ void loop1() {
         display.println();
         display.println("Scaling : L+A+Du/Dd");
         display.println("Snapping: R+A+Du/Dd");
-      } else if (cal_view_index == 3) {
+      } else if (cal_view_index == 4) {
         // C-Stick settings help
         display.setCursor(0, 0);
         display.println("C-Stick Commands:");
@@ -1002,7 +1283,7 @@ void loop1() {
         display.println();
         display.println("Scaling : L+A+Z+Du/Dd");
         display.println("Snapping: R+A+Z+Du/Dd");
-      } else if (cal_view_index == 4) {
+      } else if (cal_view_index == 5) {
         // Trigger settings help
         display.setCursor(0, 0);
         display.println("Trigger Commands:");
@@ -1012,7 +1293,7 @@ void loop1() {
         display.println();
         display.println("R Mode  : AB+R");
         display.println("R Offset: B+R+Du/Dd");
-      } else if (cal_view_index == 5) {
+      } else if (cal_view_index == 6) {
         // Button remaps help
         display.setCursor(0, 0);
         display.println("Btn Remap Commands:");
@@ -1024,7 +1305,7 @@ void loop1() {
         display.println();
         display.println("Example: Remap X<->Z");
         display.println("Press A,B,Du,L,R,Z,Y,X");
-      } else if (cal_view_index == 6) {
+      } else if (cal_view_index == 7) {
         // Other settings help
         display.setCursor(0, 0);
         display.println("Other Commands:");
