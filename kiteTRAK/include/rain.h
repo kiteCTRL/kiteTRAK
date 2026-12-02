@@ -1,3 +1,5 @@
+#pragma once
+
 // Animation found from reddit user 'Beginning_Living4052'
 // Ported to bitmap CPP from img2cpp tool
 
