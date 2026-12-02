@@ -1,3 +1,6 @@
+#pragma once
+#include <Adafruit_GFX.h>
+
 // Animation was made from Cody Claus as shown in example from "https://www.behance.net/gallery/116364979/Generative-Flame-Animation-Tool"
 // Ported to bitmap CPP from img2cpp tool
 

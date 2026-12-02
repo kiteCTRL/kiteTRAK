@@ -15,8 +15,8 @@ Hardware, firmware, and rumble motor bracket 3D model designed by me and top-she
 * Press Z + D-pad Left/Right to navigate the multiple modes with visuals showing which mode you are about to select
 * Releasing Z (or while holding, pressing D-pad Up/Down) will exit the menu navigation into the mode you are seeing
 * Pressing Z + D-pad Up/Down will navigate the various views within the mode you are in
-* Holding Z + Start for 3 seconds on any of the below views will set that to be the default screen after booting
-    * There is also a lock icon displayed in the top-right to let you know if your Phob has safe mode enabled (locked icon) or disabled (unlocked icon)
+* In Settings, Z + D-pad Up/Down selects the row marked with `< >`; D-pad Left/Right without Z cycles the selected option.
+* There is also a lock icon displayed in the top-right to let you know if your Phob has safe mode enabled (locked icon) or disabled (unlocked icon)
 
 ### Button Mode
 <img width="560" height="560" alt="PXL_20260826_154814305 (1)" src="https://github.com/user-attachments/assets/0540e5b4-5fb1-44ca-a224-17d676927149" />  

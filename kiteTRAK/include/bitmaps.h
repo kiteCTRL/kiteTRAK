@@ -1,3 +1,6 @@
+#pragma once
+#include <Adafruit_GFX.h>
+
 // Art and assets made and used from https://lopaka.app/
 
 // Drifloon Bitmaps
