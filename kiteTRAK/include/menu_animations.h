@@ -33,7 +33,7 @@ private:
     Splash splashes[MAX_SPLASHES]{}; // Splash animation state
 
 public:
-    virtual const char* MenuName() override { return "Animations"; };
+    virtual const char* MenuName() override { return "Animat."; };
     virtual void Draw(
         const Buttons& buttons,
         const Buttons& previous_buttons,
