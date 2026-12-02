@@ -128,7 +128,7 @@ static void display_menu(Adafruit_SSD1306& display, Menu& menu, bool Dl, bool Dr
     display.setTextColor(SSD1306_WHITE);
     display.setFont(&FreeSansBold9pt7b);
     display.setCursor(0, 0);
-    display.drawBitmap(16, 1, menu_border_bmp, 96, 61, 1);
+    display.drawBitmap(16, 1, menu_border_bmp, 96, 63, 1);
 
     // Draw arrows
     if (Dl && Z) {
@@ -152,10 +152,9 @@ static void display_menu(Adafruit_SSD1306& display, Menu& menu, bool Dl, bool Dr
     const char* menu_text = menu.MenuName();
     display.getTextBounds(menu_text, 0, 0, &x1, &y1, &w, &h);
 
-    // Center text on the screen
-    int text_x = (SCREEN_WIDTH - w) / 2;
-    int text_y = (SCREEN_HEIGHT + h) / 2;
+    // Center horizontally and keep a shared baseline with room for descenders.
+    int text_x = (SCREEN_WIDTH - w) / 2 - x1;
 
-    display.setCursor(text_x, text_y + 18); // Adjust to bottom of border
+    display.setCursor(text_x, 56);
     display.print(menu_text);
 }
